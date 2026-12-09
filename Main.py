@@ -1,4 +1,4 @@
-# This File contains the code that starts the camera, detection, and control.
+<h5>This file contains the code that starts the camera, automation and control</h1>
 #!/usr/bin/env python3
 """Realtime MANUAL/AUTO pothole rover with mock and hardware backends.
 
