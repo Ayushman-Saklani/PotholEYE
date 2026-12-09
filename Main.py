@@ -1,47 +1,10 @@
 # This File contains the code that starts the camera, detection, and control.
 #!/usr/bin/env python3
-"""
-PotholEYE - dual-mode (MANUAL / AUTO) pothole-detecting rover.
+"""Realtime MANUAL/AUTO pothole rover with mock and hardware backends.
 
-Everything is REAL-TIME ONLY: no GPS, no coordinates, no maps, and nothing is
-saved or logged to a database/file.
-
-Thread layout (nothing blocks anything else)
---------------------------------------------
-  VisionThread      camera capture -> YOLO inference -> annotated MJPEG frame
-  UltrasonicThread  polls the distance sensor at ULTRASONIC_HZ
-  Controller        applies MANUAL commands / runs AUTO decision logic, owns motors
-  StatusThread      prints (or later: draws on an OLED) the current status
-  Flask server      main thread; only writes commands/mode into SharedState
-
-Install
--------
-  pip install flask opencv-python numpy            # always needed
-  pip install ultralytics                          # YOLO detector
-  pip install pyserial                             # serial motors / distance (Arduino etc.)
-  pip install gpiozero                             # direct GPIO on a Raspberry Pi
-
-Run
----
-  python main.py                                   # everything mocked (PC test)
-  python main.py --real                            # real camera + YOLO + serial motors/distance
-  python main.py --camera opencv --detector yolo   # mix and match (see --help)
-
-App API (default http://<rover-ip>:5000)
-----------------------------------------
-  GET  /          tiny built-in test page (video, status, mode + drive buttons)
-  GET  /video     MJPEG stream with pothole boxes drawn on it
-  GET  /status    JSON: mode, distance, detections, warnings, current action
-  GET  /mode      JSON: {"mode": "MANUAL"}
-  POST /mode      {"mode": "MANUAL" | "AUTO"}
-  POST /drive     {"command": "FORWARD|BACKWARD|LEFT|RIGHT|STOP"}  (MANUAL mode only)
-                  Send it repeatedly (~every 200 ms) while a button is held; the rover
-                  stops by itself if commands stop arriving (dead-man watchdog).
-
-Serial protocol (for the "serial" backends, e.g. Arduino motor/sensor board)
-----------------------------------------------------------------------------
-  PC -> MCU : "F\\n" "B\\n" "L\\n" "R\\n" "S\\n"   (forward/back/left/right/stop)
-  MCU -> PC : "D:<distance_cm>\\n"                (streamed continuously, ~10 Hz)
+Run `python main.py` for mock mode or `python main.py --real` for hardware.
+The Flask API defaults to port 5000. Serial commands are F/B/L/R/S; the
+sensor streams distances as D:<cm>. Manual drive commands use a watchdog.
 """
 
 from __future__ import annotations
@@ -57,85 +20,65 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
-# =============================================================================
-# CONFIGURATION  (edit these; most can also be overridden from the command line)
-# =============================================================================
+CAMERA_BACKEND = "mock"
+DETECTOR_BACKEND = "mock"
+MOTOR_BACKEND = "mock"
+DISTANCE_BACKEND = "mock"
 
-# --- Backends: "mock" lets you test everything on a PC without hardware -------
-CAMERA_BACKEND = "mock"      # "mock" | "opencv"
-DETECTOR_BACKEND = "mock"    # "mock" | "yolo"
-MOTOR_BACKEND = "mock"       # "mock" | "serial" | "gpio"
-DISTANCE_BACKEND = "mock"    # "mock" | "serial" | "gpio"
-
-# --- Camera -------------------------------------------------------------------
-CAMERA_SOURCE = 0            # webcam index, or a stream URL (IP cam / ESP32-CAM)
+CAMERA_SOURCE = 0
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
 MOCK_CAMERA_FPS = 20
-JPEG_QUALITY = 70            # quality of frames streamed to the app
-STREAM_MAX_FPS = 20          # cap per connected viewer
+JPEG_QUALITY = 70
+STREAM_MAX_FPS = 20
 
-# --- YOLO ---------------------------------------------------------------------
-MODEL_PATH = "models/pothole_yolov8.pt"   # your trained pothole weights
+MODEL_PATH = "models/pothole_yolov8.pt"
 YOLO_CONF = 0.40
 YOLO_IMGSZ = 640
-YOLO_DEVICE = None           # None = auto, or "cpu" / "cuda:0" / "mps"
-POTHOLE_CLASS_NAMES = {"pothole"}         # lower-case; empty set = accept every class
+YOLO_DEVICE = None
+POTHOLE_CLASS_NAMES = {"pothole"}
 
-# --- Serial link (Arduino / motor-driver MCU) ----------------------------------
-SERIAL_PORT = "/dev/ttyUSB0"              # Windows e.g. "COM3"
+SERIAL_PORT = "/dev/ttyUSB0"
 SERIAL_BAUD = 115200
 
-# --- GPIO pins, BCM numbering (Raspberry Pi + L298N-style driver) ---------------
 MOTOR_PINS = {
-    "left":  {"forward": 17, "backward": 27, "enable": 12},   # enable = PWM pin
+    "left":  {"forward": 17, "backward": 27, "enable": 12},
     "right": {"forward": 22, "backward": 23, "enable": 13},
 }
 ULTRASONIC_TRIG_PIN = 5
 ULTRASONIC_ECHO_PIN = 6      # HC-SR04 echo is 5 V: use a voltage divider for the Pi!
 ULTRASONIC_MAX_CM = 200
 
-# --- Motor speeds (0.0 - 1.0, used by the GPIO backend) --------------------------
 MOTOR_SPEED = 0.70
 TURN_SPEED = 0.60
 
-# --- Distance thresholds (cm) ----------------------------------------------------
-OBSTACLE_WARN_CM = 50            # app gets a "close obstacle" warning
-OBSTACLE_STOP_CM = 25            # AUTO: stop and turn away
-MANUAL_EMERGENCY_STOP_CM = 15    # MANUAL: forward motion is blocked below this
-MANUAL_SAFETY_OVERRIDE = True    # False = MANUAL only warns, never overrides the user
-DISTANCE_STALE_S = 1.0           # older than this = "no distance data"
-VISION_STALE_S = 2.0             # AUTO halts if no fresh camera frames for this long
+OBSTACLE_WARN_CM = 50
+OBSTACLE_STOP_CM = 25
+MANUAL_EMERGENCY_STOP_CM = 15
+MANUAL_SAFETY_OVERRIDE = True
+DISTANCE_STALE_S = 1.0
+VISION_STALE_S = 2.0
 
-# --- Pothole "in my path" zone (fractions of the frame) ---------------------------
-PATH_ZONE_X = (0.25, 0.75)       # horizontal corridor the rover will drive through
-POTHOLE_NEAR_Y = 0.55            # box bottom edge below this fraction of height = close
+PATH_ZONE_X = (0.25, 0.75)
+POTHOLE_NEAR_Y = 0.55
 
-# --- Autonomous behaviour ---------------------------------------------------------
 CONTROL_HZ = 20
-AVOID_PAUSE_S = 0.25             # stand still briefly before turning
-AVOID_TURN_S = 0.70              # how long to turn away
-OBSTACLE_DEFAULT_TURN = "LEFT"   # turn direction when only the ultrasonic triggered
-OBSTACLE_REPEAT_WINDOW_S = 3.0   # repeated obstacle avoids inside this window flip direction
+AVOID_PAUSE_S = 0.25
+AVOID_TURN_S = 0.70
+OBSTACLE_DEFAULT_TURN = "LEFT"
+OBSTACLE_REPEAT_WINDOW_S = 3.0
 
-# --- Manual behaviour ---------------------------------------------------------------
-DEFAULT_MODE = "MANUAL"          # always boot into the safer mode
-MANUAL_CMD_TIMEOUT_S = 0.5       # dead-man watchdog: no command for this long -> STOP
+DEFAULT_MODE = "MANUAL"
+MANUAL_CMD_TIMEOUT_S = 0.5
 
-# --- Sensors / status ---------------------------------------------------------------
 ULTRASONIC_HZ = 10
 STATUS_PRINT_S = 1.0
 
-# --- Wi-Fi / app server -------------------------------------------------------------
 SERVER_HOST = "0.0.0.0"
 SERVER_PORT = 5000
-API_TOKEN = ""                   # set a string to require X-API-Token header / ?token=
-
-# =============================================================================
-# Basic types
-# =============================================================================
+API_TOKEN = ""
 
 log = logging.getLogger("potholeye")
 
@@ -151,7 +94,6 @@ class Command(str, Enum):
     LEFT = "LEFT"
     RIGHT = "RIGHT"
     STOP = "STOP"
-
 
 @dataclass
 class Detection:
@@ -183,32 +125,27 @@ def is_in_path(det: Detection, width: int, height: int) -> bool:
     return overlaps and near
 
 
-# =============================================================================
-# Shared state (the only thing threads use to talk to each other)
-# =============================================================================
-
 class SharedState:
     def __init__(self) -> None:
         self._cv = threading.Condition()
         self._mode = Mode(DEFAULT_MODE)
-        # distance
+
         self._distance_cm: Optional[float] = None
         self._distance_ts = 0.0
-        # vision
+
         self._detections: List[Detection] = []
         self._frame_size: Tuple[int, int] = (FRAME_WIDTH, FRAME_HEIGHT)
         self._jpeg: Optional[bytes] = None
         self._frame_id = 0
         self._frame_ts = 0.0
         self._fps = 0.0
-        # manual command
+
         self._manual_cmd = Command.STOP
         self._manual_ts = 0.0
-        # human-readable status
+
         self._action = "IDLE"
         self._warning = ""
 
-    # ---- mode ----
     def set_mode(self, mode: Mode) -> None:
         with self._cv:
             if mode != self._mode:
@@ -220,7 +157,6 @@ class SharedState:
         with self._cv:
             return self._mode
 
-    # ---- manual command ----
     def set_manual_command(self, cmd: Command) -> None:
         with self._cv:
             self._manual_cmd = cmd
@@ -231,7 +167,6 @@ class SharedState:
         with self._cv:
             return self._manual_cmd, time.monotonic() - self._manual_ts
 
-    # ---- distance ----
     def set_distance(self, cm: Optional[float]) -> None:
         with self._cv:
             self._distance_cm = cm
@@ -246,7 +181,6 @@ class SharedState:
                 return None
             return self._distance_cm
 
-    # ---- vision ----
     def publish_frame(self, jpeg: bytes, dets: List[Detection],
                       size: Tuple[int, int], fps: float) -> None:
         with self._cv:
@@ -269,7 +203,6 @@ class SharedState:
             age = time.monotonic() - self._frame_ts if self._frame_ts else float("inf")
             return list(self._detections), self._frame_size, age
 
-    # ---- status text ----
     def set_status(self, action: str, warning: str = "") -> None:
         with self._cv:
             self._action = action
@@ -295,10 +228,6 @@ class SharedState:
             }
 
 
-# =============================================================================
-# Hardware abstraction: motors
-# =============================================================================
-
 class MotorDriver(ABC):
     """Backends only implement _apply(); everything else is shared."""
 
@@ -311,7 +240,7 @@ class MotorDriver(ABC):
 
     def drive(self, cmd: Command) -> None:
         with self._lock:
-            if cmd == self._current:      # don't spam the hardware with repeats
+            if cmd == self._current:
                 return
             self._apply(cmd)
             self._current = cmd
@@ -354,7 +283,7 @@ class GPIOMotors(MotorDriver):
 
     def __init__(self) -> None:
         super().__init__()
-        from gpiozero import Motor  # imported lazily so PCs don't need it
+        from gpiozero import Motor
         self.left_motor = Motor(pwm=True, **MOTOR_PINS["left"])
         self.right_motor = Motor(pwm=True, **MOTOR_PINS["right"])
 
@@ -372,25 +301,21 @@ class GPIOMotors(MotorDriver):
         left, right = {
             Command.FORWARD: (s, s),
             Command.BACKWARD: (-s, -s),
-            Command.LEFT: (-t, t),     # pivot left
-            Command.RIGHT: (t, -t),    # pivot right
+            Command.LEFT: (-t, t),
+            Command.RIGHT: (t, -t),
             Command.STOP: (0, 0),
         }[cmd]
         self._set(self.left_motor, left)
         self._set(self.right_motor, right)
 
 
-# =============================================================================
-# Hardware abstraction: serial link, distance sensors
-# =============================================================================
-
 class SerialLink:
     """One serial port shared by motors (writes) and ultrasonic (reads 'D:<cm>')."""
 
     def __init__(self, port: str, baud: int) -> None:
-        import serial  # pyserial
+        import serial
         self._ser = serial.Serial(port, baud, timeout=0.1)
-        time.sleep(2.0)  # Arduino-style boards reset when the port opens
+        time.sleep(2.0)
         self._write_lock = threading.Lock()
         self._dist: Tuple[Optional[float], float] = (None, 0.0)
         self._closing = threading.Event()
@@ -462,15 +387,11 @@ class GPIODistance(DistanceSensor):
                                 max_distance=ULTRASONIC_MAX_CM / 100)
 
     def read_cm(self) -> Optional[float]:
-        return self._sensor.distance * 100  # gpiozero returns metres, capped at max_distance
+        return self._sensor.distance * 100
 
     def close(self) -> None:
         self._sensor.close()
 
-
-# =============================================================================
-# Hardware abstraction: camera + detector
-# =============================================================================
 
 class Camera(ABC):
     @abstractmethod
@@ -487,7 +408,7 @@ class OpenCVCamera(Camera):
         self.cap = cv2.VideoCapture(CAMERA_SOURCE)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always the freshest frame
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self.cap.isOpened():
             raise RuntimeError(f"Cannot open camera source {CAMERA_SOURCE!r}")
 
@@ -545,15 +466,11 @@ class MockDetector(Detector):
         h, w = frame.shape[:2]
         phase = time.monotonic() % 16
         if 4 <= phase < 7:
-            return [Detection(0.40 * w, 0.55 * h, 0.60 * w, 0.80 * h, 0.88)]   # in path
+            return [Detection(0.40 * w, 0.55 * h, 0.60 * w, 0.80 * h, 0.88)]
         if 10 <= phase < 12:
-            return [Detection(0.05 * w, 0.50 * h, 0.20 * w, 0.75 * h, 0.76)]   # not in path
+            return [Detection(0.05 * w, 0.50 * h, 0.20 * w, 0.75 * h, 0.76)]
         return []
 
-
-# =============================================================================
-# Worker threads
-# =============================================================================
 
 class VisionThread(threading.Thread):
     """Capture -> YOLO -> annotate -> JPEG, as fast as the detector allows."""
@@ -588,7 +505,7 @@ class VisionThread(threading.Thread):
     def _annotate(self, frame, dets: List[Detection]) -> None:
         import cv2
         h, w = frame.shape[:2]
-        # driving corridor (thin guide lines)
+
         for x in (int(PATH_ZONE_X[0] * w), int(PATH_ZONE_X[1] * w)):
             cv2.line(frame, (x, 0), (x, h), (255, 255, 0), 1)
         for d in dets:
@@ -631,7 +548,7 @@ class Controller(threading.Thread):
         super().__init__(name="controller", daemon=True)
         self.motors, self.state, self.stop_event = motors, state, stop
         self._last_mode: Optional[Mode] = None
-        self._phase = "DRIVE"                 # DRIVE | PAUSE | TURN  (AUTO only)
+        self._phase = "DRIVE"
         self._phase_until = 0.0
         self._turn_cmd = Command.LEFT
         self._obstacle_dir = Command(OBSTACLE_DEFAULT_TURN)
@@ -652,10 +569,9 @@ class Controller(threading.Thread):
             self.stop_event.wait(max(0.0, period - (time.monotonic() - t0)))
         self.motors.shutdown()
 
-    # ---- one control cycle ----
     def _tick(self, now: float) -> None:
         mode = self.state.get_mode()
-        if mode != self._last_mode:           # clean slate on every mode switch
+        if mode != self._last_mode:
             self.motors.stop()
             self._phase = "DRIVE"
             self._last_mode = mode
@@ -676,11 +592,10 @@ class Controller(threading.Thread):
         else:
             self._auto_step(now, dist, blocking, (w, h), frame_age, warning)
 
-    # ---- MANUAL ----
     def _manual_step(self, dist: Optional[float], warning: str) -> None:
         cmd, age = self.state.get_manual_command()
         if age > MANUAL_CMD_TIMEOUT_S:
-            cmd = Command.STOP                # dead-man switch
+            cmd = Command.STOP
 
         action = cmd.value
         if (MANUAL_SAFETY_OVERRIDE and cmd == Command.FORWARD
@@ -692,10 +607,9 @@ class Controller(threading.Thread):
         self.motors.drive(cmd)
         self.state.set_status(action, warning)
 
-    # ---- AUTO ----
     def _auto_step(self, now: float, dist: Optional[float], blocking: List[Detection],
                    size: Tuple[int, int], frame_age: float, warning: str) -> None:
-        # Fail-safe: never drive blind.
+
         if dist is None:
             self.motors.stop()
             self._phase = "DRIVE"
@@ -707,7 +621,6 @@ class Controller(threading.Thread):
             self.state.set_status("HOLD (no camera data)", "No fresh camera frames")
             return
 
-        # Finish any avoidance manoeuvre already in progress.
         if self._phase == "PAUSE":
             self.motors.stop()
             if now >= self._phase_until:
@@ -721,7 +634,6 @@ class Controller(threading.Thread):
                 self.motors.stop()
             return
 
-        # DRIVE phase: look for a reason to avoid.
         obstacle = dist <= OBSTACLE_STOP_CM
         if blocking or obstacle:
             self._begin_avoidance(now, dist, blocking, size, warning)
@@ -733,12 +645,12 @@ class Controller(threading.Thread):
                          size: Tuple[int, int], warning: str) -> None:
         w, _ = size
         if blocking:
-            nearest = max(blocking, key=lambda d: d.y2)           # lowest box = closest
+            nearest = max(blocking, key=lambda d: d.y2)
             self._turn_cmd = Command.RIGHT if nearest.cx < w / 2 else Command.LEFT
             reason = "pothole"
         else:
             if now - self._last_obstacle_avoid < OBSTACLE_REPEAT_WINDOW_S:
-                # Still blocked after the last turn: try the other way.
+
                 self._obstacle_dir = Command.LEFT if self._obstacle_dir == Command.RIGHT else Command.RIGHT
             self._last_obstacle_avoid = now
             self._turn_cmd = self._obstacle_dir
@@ -749,22 +661,10 @@ class Controller(threading.Thread):
         self.state.set_status(f"STOP: {reason}, will turn {self._turn_cmd.value}", warning)
 
 
-class StatusDisplay(ABC):
-    @abstractmethod
-    def show(self, lines: List[str]) -> None: ...
-
-
-class ConsoleDisplay(StatusDisplay):
-    """Swap for an OLED class (e.g. luma.oled) by implementing show() the same way."""
-
-    def show(self, lines: List[str]) -> None:
-        log.info(" | ".join(lines))
-
-
 class StatusThread(threading.Thread):
-    def __init__(self, display: StatusDisplay, state: SharedState, stop: threading.Event) -> None:
+    def __init__(self, state: SharedState, stop: threading.Event) -> None:
         super().__init__(name="status", daemon=True)
-        self.display, self.state, self.stop_event = display, state, stop
+        self.state, self.stop_event = state, stop
 
     def run(self) -> None:
         while not self.stop_event.is_set():
@@ -776,13 +676,9 @@ class StatusThread(threading.Thread):
                      f"ACT {s['action']}"]
             if s["warning"]:
                 lines.append(f"WARN {s['warning']}")
-            self.display.show(lines)
+            log.info(" | ".join(lines))
             self.stop_event.wait(STATUS_PRINT_S)
 
-
-# =============================================================================
-# Wi-Fi / app server (Flask). It never touches motors: it only updates SharedState.
-# =============================================================================
 
 TEST_PAGE = """<!doctype html>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -846,7 +742,7 @@ def create_app(state: SharedState, stop: threading.Event):
         return None
 
     @app.after_request
-    def _cors(resp):                      # lets a separate web/mobile app call the API
+    def _cors(resp):
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-API-Token"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
@@ -902,10 +798,6 @@ def create_app(state: SharedState, stop: threading.Event):
 
     return app
 
-
-# =============================================================================
-# Wiring / entry point
-# =============================================================================
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="PotholEYE rover controller")
@@ -970,7 +862,7 @@ def main() -> None:
         VisionThread(camera, detector, state, stop),
         UltrasonicThread(sensor, state, stop),
         Controller(motors, state, stop),
-        StatusThread(ConsoleDisplay(), state, stop),
+        StatusThread(state, stop),
     ]
     for t in threads:
         t.start()
@@ -986,14 +878,14 @@ def main() -> None:
         stop.set()
         for t in threads:
             t.join(timeout=2.0)
-        motors.shutdown()                 # guarantees the rover is stopped
+        motors.shutdown()
         for closer in (camera.close, sensor.close, link.close if link else (lambda: None)):
             try:
                 closer()
             except Exception:
                 pass
 
-
 if __name__ == "__main__":
     main()
-Have fun <h1>coder</h1>
+
+Have fun <h1><b>coder</b></h1>
